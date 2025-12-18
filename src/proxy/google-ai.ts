@@ -7,9 +7,31 @@ import {
   createPreprocessorMiddleware,
   finalizeSignedRequest,
 } from "./middleware/request";
-import { ProxyResHandlerWithBody } from "./middleware/response";
+import {
+  ProxyResHandlerWithBody,
+  customStreamTransformer,
+} from "./middleware/response";
 import { addGoogleAIKey } from "./middleware/request/mutators/add-google-ai-key";
 import { createQueuedProxyMiddleware } from "./middleware/request/proxy-middleware-factory";
+
+// https://ai.google.dev/api/rest/v1beta/Content
+type Content = {
+  parts: Part[];
+  role?: string;
+};
+
+// https://ai.google.dev/api/rest/v1beta/Part
+type Part = {
+  text?: string;
+  inlineData?: {
+    mimeType: string;
+    data: string;
+  };
+  fileData?: {
+    mimeType: string;
+    fileUri: string;
+  };
+};
 
 let modelsCache: any = null;
 let modelsCacheTime = 0;
@@ -81,7 +103,7 @@ function transformGoogleAIResponse(
 ): Record<string, any> {
   const totalTokens = (req.promptTokens ?? 0) + (req.outputTokens ?? 0);
   const parts = resBody.candidates[0].content?.parts ?? [{ text: "" }];
-  const content = parts[0].text.replace(/^(.{0,50}?): /, () => "");
+  const content = parts[0].text?.replace(/^(.{0,50}?): /, () => "") ?? "";
   return {
     id: "goo-" + v4(),
     object: "chat.completion",
@@ -102,13 +124,19 @@ function transformGoogleAIResponse(
   };
 }
 
+const googleAIStreamingResponseHandler = customStreamTransformer({
+  transformer: transformGoogleAIResponse,
+  service: "google-ai",
+});
+
 const googleAIProxy = createQueuedProxyMiddleware({
   target: ({ signedRequest }) => {
     if (!signedRequest) throw new Error("Must sign request before proxying");
-    const { protocol, hostname} = signedRequest;
+    const { protocol, hostname } = signedRequest;
     return `${protocol}//${hostname}`;
   },
   mutations: [addGoogleAIKey, finalizeSignedRequest],
+  streamingResponseHandler: googleAIStreamingResponseHandler,
   blockingResponseHandler: googleAIBlockingResponseHandler,
 });
 
@@ -121,7 +149,10 @@ googleAIRouter.post(
   ipLimiter,
   createPreprocessorMiddleware(
     { inApi: "google-ai", outApi: "google-ai", service: "google-ai" },
-    { beforeTransform: [maybeReassignModel], afterTransform: [setStreamFlag] }
+    {
+      beforeTransform: [maybeReassignModel],
+      afterTransform: [setStreamFlag],
+    }
   ),
   googleAIProxy
 );
@@ -132,7 +163,9 @@ googleAIRouter.post(
   ipLimiter,
   createPreprocessorMiddleware(
     { inApi: "openai", outApi: "google-ai", service: "google-ai" },
-    { afterTransform: [maybeReassignModel] }
+    {
+      afterTransform: [transformSystemInstruction, maybeReassignModel],
+    }
   ),
   googleAIProxy
 );
@@ -171,6 +204,47 @@ function maybeReassignModel(req: Request) {
 
   req.log.info({ requested }, "Reassigning model to gemini-1.5-pro-latest");
   req.body.model = "gemini-1.5-pro-latest";
+}
+
+/**
+ * Moves the system instruction from the dedicated field to the messages array.
+ * This is necessary because the Google AI API does not have a separate field
+ * for system instructions.  The proxy has already transformed the OpenAI
+ * request to the Google AI format, so we can expect `req.body.contents` to be
+ * an array of `Content` objects.
+ */
+function transformSystemInstruction(req: Request) {
+  const { system_instruction } = req.body;
+  if (!system_instruction) {
+    return;
+  }
+
+  req.log.info("Transforming system instruction");
+
+  const { contents } = req.body;
+  if (!contents || !Array.isArray(contents) || contents.length === 0) {
+    throw new Error("Cannot add system instruction to empty contents");
+  }
+
+  // Find the first user message and insert the system instruction before it.
+  const userMessageIndex = contents.findIndex(
+    (c: Content) => c.role === "user"
+  );
+  if (userMessageIndex === -1) {
+    throw new Error("Could not find user message to insert system instruction");
+  }
+
+  contents.splice(userMessageIndex, 0, {
+    role: "user",
+    parts: [{ text: system_instruction }],
+  });
+  contents.splice(userMessageIndex + 1, 0, {
+    role: "model",
+    parts: [{ text: "Okay." }],
+  });
+
+  // Don't need this anymore
+  delete req.body.system_instruction;
 }
 
 export const googleAI = googleAIRouter;
